@@ -163,6 +163,11 @@ export function Notice({ kind = 'info', children }) {
  * Rating — stars are decorative; the number is what gets announced.
  * ------------------------------------------------------------------------- */
 export function Rating({ value, count }) {
+  // No parent reviews yet: say so instead of showing made-up stars.
+  if (value == null || Number.isNaN(Number(value)) || Number(value) <= 0) {
+    return <span className="rating rating--empty">No reviews yet</span>;
+  }
+  value = Number(value);
   const full = Math.round(value);
   return (
     <span className="rating">
@@ -174,9 +179,9 @@ export function Rating({ value, count }) {
         ))}
       </span>
       <span className="rating__value" aria-hidden="true">{value.toFixed(1)}</span>
-      {count != null && <span className="rating__count" aria-hidden="true">· {count} families</span>}
+      {count != null && <span className="rating__count" aria-hidden="true">· {count} {count === 1 ? 'review' : 'reviews'}</span>}
       <span className="visually-hidden">
-        {value.toFixed(1)} out of 5 stars{count != null ? ` from ${count} families` : ''}
+        {value.toFixed(1)} out of 5 stars{count != null ? ` from ${count} ${count === 1 ? 'review' : 'reviews'}` : ''}
       </span>
     </span>
   );

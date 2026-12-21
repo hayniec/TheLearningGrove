@@ -17,8 +17,6 @@ import {
   addResource,
   getPosts,
   addPost,
-  getUserByEmail,
-  createUser,
   getSubUsers,
   createSubUser,
   getCoParents,
@@ -47,11 +45,57 @@ import {
   updateUserRolePermissions,
   isSiteOwner,
   isModeratorOrOwner,
-  SITE_OWNER_EMAILS,
-  hashPassword,
   updateUserProfile,
-  changeUserPassword
+  changeUserPassword,
+  getCurrentProfile,
+  signInWithEmail,
+  registerParent,
+  signOutUser,
+  sendPasswordReset,
+  setNewPassword,
+  onAuthChange,
+  getSiteCounts
 } from './supabaseClient';
+
+// Escape text before putting it into HTML strings (map pop-ups)
+const escapeHtml = (value) => String(value ?? '')
+  .replace(/&/g, '&amp;')
+  .replace(/</g, '&lt;')
+  .replace(/>/g, '&gt;')
+  .replace(/"/g, '&quot;')
+  .replace(/'/g, '&#39;');
+
+// Curriculum entries store grades as words ("2nd Grade", "Kindergarten",
+// "Middle School"); the filter uses K and 1-12. Turn an entry's grades into
+// filter values so the two can be compared.
+const GRADE_BANDS = {
+  'elementary': ['K', '1', '2', '3', '4', '5'],
+  'middle school': ['6', '7', '8'],
+  'high school': ['9', '10', '11', '12'],
+  'all grades': ['K', '1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12']
+};
+const gradeLevelToFilterValues = (label) => {
+  const text = String(label || '').trim().toLowerCase();
+  if (!text) return [];
+  const kRange = text.match(/^k\s*(?:-|to|–)\s*(\d{1,2})/);
+  if (kRange) {
+    const out = ['K'];
+    for (let g = 1; g <= Number(kRange[1]); g++) out.push(String(g));
+    return out;
+  }
+  if (text === 'k' || text.includes('kindergarten')) return ['K'];
+  for (const band of Object.keys(GRADE_BANDS)) {
+    if (text.includes(band)) return GRADE_BANDS[band];
+  }
+  const range = text.match(/(\d{1,2})\s*(?:-|to|–)\s*(\d{1,2})/);
+  if (range) {
+    const out = [];
+    for (let g = Number(range[1]); g <= Number(range[2]); g++) out.push(String(g));
+    return out;
+  }
+  const single = text.match(/\d{1,2}/);
+  return single ? [String(Number(single[0]))] : [];
+};
 
 // --- INLINE SVG ICONS (PREMIUM, ZERO-LATENCY) ---
 const HomeIcon = () => (
@@ -194,6 +238,11 @@ export default function App() {
 
   // Stats Counters
   const [stats, setStats] = useState({ curricula: 0, trips: 0, ads: 0, resources: 0 });
+  const [siteCounts, setSiteCounts] = useState(null);
+  const [showResetPasswordModal, setShowResetPasswordModal] = useState(false);
+  const [resetPasswordInput, setResetPasswordInput] = useState('');
+  const [resetPasswordMsg, setResetPasswordMsg] = useState(null);
+  const [authNotice, setAuthNotice] = useState(null);
 
   // User Auth & Session States
   const [currentUser, setCurrentUser] = useState(() => JSON.parse(localStorage.getItem('grove_user') || 'null'));
@@ -233,12 +282,12 @@ export default function App() {
   // Form Input States
   const [newCurriculum, setNewCurriculum] = useState({
     name: '', subject: 'Math', delivery: 'online', grouping: 'grade',
-    cost: '$$', rating: 5, favoritePart: '', answerKey: 'provided',
+    cost: '$$', rating: 0, favoritePart: '', answerKey: 'provided',
     methodology: 'spiral', onlineResources: false, selfPaced: false,
     classParticipation: false, worldview: 'secular', videos: false, description: '', websiteUrl: ''
   });
   const [newTrip, setNewTrip] = useState({
-    name: '', subject: 'Science', cost: 'Free Admission', rating: 5, description: '',
+    name: '', subject: 'Science', cost: 'Free Admission', rating: 0, description: '',
     location: '', gradeRecommendation: 'All Ages / Family Outing',
     city: '', state: '', zip: '', websiteUrl: ''
   });
@@ -295,14 +344,14 @@ export default function App() {
   // Curriculum reviews states
   const [selectedReviews, setSelectedReviews] = useState([]);
   const [showAddReviewSection, setShowAddReviewSection] = useState(false);
-  const [newReview, setNewReview] = useState({ rating: 5, description: '', favoritePart: '' });
+  const [newReview, setNewReview] = useState({ rating: 0, description: '', favoritePart: '' });
   const [reviewFormError, setReviewFormError] = useState(null);
   const [reviewingCurriculumId, setReviewingCurriculumId] = useState(null);
 
   // Field Trip reviews states
   const [selectedTripReviews, setSelectedTripReviews] = useState([]);
   const [showAddTripReviewModal, setShowAddTripReviewModal] = useState(false);
-  const [newTripReview, setNewTripReview] = useState({ rating: 5, description: '', favoritePart: '' });
+  const [newTripReview, setNewTripReview] = useState({ rating: 0, description: '', favoritePart: '' });
   const [tripReviewFormError, setTripReviewFormError] = useState(null);
 
   // Flagging Content Modal states
@@ -343,6 +392,9 @@ export default function App() {
         ads: adData.length,
         resources: resData.length
       });
+
+      const counts = await getSiteCounts();
+      if (counts) setSiteCounts(counts);
     } catch (err) {
       console.error("Failed to load backend DB data: ", err);
     }
@@ -361,8 +413,10 @@ export default function App() {
     const matchesCost = selectedCosts.length === 0 || selectedCosts.includes(item.cost);
     const matchesWorldview = selectedWorldviews.length === 0 || selectedWorldviews.includes(item.worldview);
     const matchesMethod = selectedMethodologies.length === 0 || selectedMethodologies.includes(item.methodology);
-    const matchesGrade = selectedGrades.length === 0 || 
-                         (item.gradeLevels && item.gradeLevels.some(g => selectedGrades.includes(g)));
+    const matchesGrade = selectedGrades.length === 0 ||
+                         (item.gradeLevels && item.gradeLevels
+                           .flatMap(g => gradeLevelToFilterValues(g))
+                           .some(g => selectedGrades.includes(g)));
 
     const matchesOnlineRes = !featuresFilter.onlineResources || item.onlineResources;
     const matchesSelfPaced = !featuresFilter.selfPaced || item.selfPaced;
@@ -437,6 +491,45 @@ export default function App() {
     return () => window.removeEventListener('hashchange', handleHashChange);
   }, []);
 
+  // Load the signed-in profile from Supabase Auth on start-up. The copy kept
+  // in localStorage is only a cache for a fast first paint; it is replaced by
+  // what the database says, and cleared if there is no valid session.
+  useEffect(() => {
+    let cancelled = false;
+    getCurrentProfile()
+      .then(profile => {
+        if (cancelled) return;
+        localStorage.removeItem('grove_parent_user');
+        setCurrentUser(profile);
+      })
+      .catch(err => {
+        console.error("Session check failed:", err);
+        if (!cancelled) setCurrentUser(null);
+      });
+    const unsubscribe = onAuthChange((event) => {
+      if (event === 'SIGNED_OUT') {
+        localStorage.removeItem('grove_parent_user');
+        setCurrentUser(null);
+      }
+      if (event === 'PASSWORD_RECOVERY') {
+        setResetPasswordInput('');
+        setResetPasswordMsg(null);
+        setShowResetPasswordModal(true);
+      }
+    });
+    return () => { cancelled = true; unsubscribe(); };
+  }, []);
+
+  const requireSignIn = (message, action) => {
+    if (!currentUser) {
+      setAuthMode('login');
+      setFormError(message);
+      setShowAuthModal(true);
+      return;
+    }
+    action();
+  };
+
   // Fetch subusers and pending resources based on login status
   useEffect(() => {
     if (showFamilyModal && currentUser) {
@@ -510,9 +603,9 @@ export default function App() {
           tripsWithCoords.forEach(trip => {
             const popupHtml = `
               <div style="font-family: var(--font-body); font-size: 0.85rem; line-height: 1.4; color: var(--color-text-dark);">
-                <strong style="color: var(--color-primary); font-size: 0.95rem; display: block; margin-bottom: 2px;">${trip.name}</strong>
-                <span style="font-size: 0.75rem; color: var(--color-text-muted); display: block; margin-bottom: 6px;">📍 ${trip.city || ''}, ${trip.state || ''}</span>
-                <p style="margin: 0 0 8px 0; font-size: 0.8rem; color: var(--color-text-muted); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;">${trip.description}</p>
+                <strong style="color: var(--color-primary); font-size: 0.95rem; display: block; margin-bottom: 2px;">${escapeHtml(trip.name)}</strong>
+                <span style="font-size: 0.75rem; color: var(--color-text-muted); display: block; margin-bottom: 6px;">📍 ${escapeHtml(trip.city)}, ${escapeHtml(trip.state)}</span>
+                <p style="margin: 0 0 8px 0; font-size: 0.8rem; color: var(--color-text-muted); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;">${escapeHtml(trip.description)}</p>
               </div>
             `;
             const marker = window.L.marker([trip.lat, trip.lng]).addTo(map);
@@ -546,7 +639,7 @@ export default function App() {
     } else {
       setSelectedReviews([]);
       setShowAddReviewSection(false);
-      setNewReview({ rating: 5, description: '', favoritePart: '' });
+      setNewReview({ rating: 0, description: '', favoritePart: '' });
       setReviewFormError(null);
     }
   }, [selectedCurriculumDetail]);
@@ -559,7 +652,7 @@ export default function App() {
     } else {
       setSelectedTripReviews([]);
       setShowAddTripReviewModal(false);
-      setNewTripReview({ rating: 5, description: '', favoritePart: '' });
+      setNewTripReview({ rating: 0, description: '', favoritePart: '' });
       setTripReviewFormError(null);
     }
   }, [selectedTripDetail]);
@@ -567,7 +660,7 @@ export default function App() {
   // Permission Checkers
   const isUserAdmin = (user = currentUser) => {
     if (!user) return false;
-    return isSiteOwner(user) || (user.role || '').toLowerCase() === 'admin' || (user.email && SITE_OWNER_EMAILS.includes(user.email.toLowerCase()));
+    return isSiteOwner(user);
   };
 
   const isUserModerator = (user = currentUser) => {
@@ -620,6 +713,14 @@ export default function App() {
   // Field Trip Review Submit Handler
   const handleTripReviewSubmit = async (e) => {
     e.preventDefault();
+    if (!currentUser) {
+      setTripReviewFormError("Please sign in to write a review.");
+      return;
+    }
+    if (!Number(newTripReview.rating)) {
+      setTripReviewFormError("Please choose a star rating.");
+      return;
+    }
     if (!newTripReview.description.trim()) {
       setTripReviewFormError("Please write a description or feedback for your review.");
       return;
@@ -627,17 +728,17 @@ export default function App() {
     try {
       const payload = {
         ...newTripReview,
-        userId: currentUser ? currentUser.id : 'parent-1',
-        userName: currentUser ? currentUser.name : 'Sarah Jenkins'
+        userId: currentUser.id,
+        userName: currentUser.name
       };
       const created = await addFieldTripReview(selectedTripDetail.id, payload);
       setSelectedTripReviews(prev => [created, ...prev]);
       setShowAddTripReviewModal(false);
-      setNewTripReview({ rating: 5, description: '', favoritePart: '' });
+      setNewTripReview({ rating: 0, description: '', favoritePart: '' });
       setTripReviewFormError(null);
     } catch (err) {
       console.error(err);
-      setTripReviewFormError("An unexpected error occurred while saving the review.");
+      setTripReviewFormError(err.message || "An unexpected error occurred while saving the review.");
     }
   };
 
@@ -681,8 +782,16 @@ export default function App() {
   // Form Submissions
   const handleCurriculumSubmit = async (e) => {
     e.preventDefault();
+    if (!currentUser) {
+      setFormError("Please sign in to submit a review.");
+      return;
+    }
     if (!newCurriculum.name || !newCurriculum.description) {
       setFormError("Please fill out Name and Description.");
+      return;
+    }
+    if (!Number(newCurriculum.rating)) {
+      setFormError("Please choose a star rating.");
       return;
     }
     
@@ -690,8 +799,8 @@ export default function App() {
       const payload = { 
         ...newCurriculum, 
         gradeLevels: gradeLevelsSelected, 
-        userId: currentUser ? currentUser.id : 'parent-1',
-        userName: currentUser ? currentUser.name : 'Sarah Jenkins'
+        userId: currentUser.id,
+        userName: currentUser.name
       };
       
       if (reviewingCurriculumId) {
@@ -704,7 +813,7 @@ export default function App() {
       setFormError(null);
       setNewCurriculum({
         name: '', subject: 'Math', delivery: 'online', grouping: 'grade',
-        cost: '$$', rating: 5, favoritePart: '', answerKey: 'provided',
+        cost: '$$', rating: 0, favoritePart: '', answerKey: 'provided',
         methodology: 'spiral', onlineResources: false, selfPaced: false,
         classParticipation: false, worldview: 'secular', videos: false, description: '', websiteUrl: ''
       });
@@ -713,11 +822,16 @@ export default function App() {
       fetchData();
     } catch (err) {
       console.error(err);
-      setFormError("An unexpected error occurred while saving the review.");
+      setFormError(err.message || "An unexpected error occurred while saving the review.");
     }
   };
 
   const handleOpenReviewForExisting = (curriculumDetail) => {
+    if (!currentUser) {
+      setSelectedCurriculumDetail(null);
+      requireSignIn("Please sign in to write a review.", () => {});
+      return;
+    }
     setSelectedCurriculumDetail(null);
     setReviewingCurriculumId(curriculumDetail.id);
     setNewCurriculum({
@@ -726,7 +840,7 @@ export default function App() {
       delivery: curriculumDetail.delivery,
       grouping: curriculumDetail.grouping,
       cost: curriculumDetail.cost,
-      rating: 5,
+      rating: 0,
       favoritePart: '',
       answerKey: curriculumDetail.answerKey,
       methodology: curriculumDetail.methodology,
@@ -827,7 +941,7 @@ export default function App() {
         ...newTrip, 
         gradeRecommendation: gradeRecommendationString, 
         lat, lng, 
-        userId: currentUser ? currentUser.id : 'parent-1' 
+        userId: currentUser ? currentUser.id : null
       };
       const createdTrip = await addFieldTrip(payload);
       setFieldTrips(prev => [createdTrip, ...prev.filter(t => t.id !== createdTrip.id)]);
@@ -835,7 +949,7 @@ export default function App() {
       setFormError(null);
       setSelectedTripGrades(['All Ages / Family Outing']);
       setNewTrip({
-        name: '', subject: 'Science', cost: 'Free Admission', rating: 5, description: '',
+        name: '', subject: 'Science', cost: 'Free Admission', rating: 0, description: '',
         location: '', gradeRecommendation: 'All Ages / Family Outing',
         city: '', state: '', zip: '', websiteUrl: ''
       });
@@ -854,7 +968,7 @@ export default function App() {
     }
 
     try {
-      await addBusinessAd({ ...newAd, userId: currentUser ? currentUser.id : 'parent-1' });
+      await addBusinessAd({ ...newAd, userId: currentUser ? currentUser.id : null });
       setShowAdModal(false);
       setFormError(null);
       setNewAd({
@@ -876,7 +990,7 @@ export default function App() {
     }
 
     try {
-      await addPost({ ...newPost, userId: currentUser ? currentUser.id : 'parent-1' });
+      await addPost({ ...newPost, userId: currentUser ? currentUser.id : null });
       setShowPostModal(false);
       setFormError(null);
       setNewPost({
@@ -897,7 +1011,12 @@ export default function App() {
   };
 
   const handleSaveUserRoles = async (userId, primaryRole, assignedRoles) => {
-    await updateUserRolePermissions(userId, primaryRole, assignedRoles);
+    try {
+      await updateUserRolePermissions(userId, primaryRole, assignedRoles);
+    } catch (err) {
+      setRoleUpdateMsg(err.message || "Could not update roles.");
+      return;
+    }
     setAllUsersList(prev => prev.map(u => u.id === userId ? { ...u, role: primaryRole, assignedRoles } : u));
     if (currentUser && currentUser.id === userId) {
       const updated = { ...currentUser, role: primaryRole, assignedRoles };
@@ -937,12 +1056,12 @@ export default function App() {
       setPasswordMsg({ kind: 'error', text: 'New passwords do not match.' });
       return;
     }
-    if (changePasswordForm.newPassword.length < 6) {
-      setPasswordMsg({ kind: 'error', text: 'New password must be at least 6 characters.' });
+    if (changePasswordForm.newPassword.length < 8) {
+      setPasswordMsg({ kind: 'error', text: 'New password must be at least 8 characters.' });
       return;
     }
     try {
-      await changeUserPassword(currentUser.id, changePasswordForm.currentPassword, changePasswordForm.newPassword);
+      await changeUserPassword(changePasswordForm.currentPassword, changePasswordForm.newPassword);
       setPasswordMsg({ kind: 'success', text: 'Password changed successfully!' });
       setChangePasswordForm({ currentPassword: '', newPassword: '', confirmPassword: '' });
       setTimeout(() => setPasswordMsg(null), 3000);
@@ -954,84 +1073,84 @@ export default function App() {
 
   const handleAuthSubmit = async (e) => {
     e.preventDefault();
+    setAuthNotice(null);
+    if (authMode === 'forgot') {
+      try {
+        await sendPasswordReset(authForm.email);
+        setFormError(null);
+        setAuthNotice("If that email has an account, a reset link is on its way. Open it on this device to choose a new password.");
+      } catch (err) {
+        console.error(err);
+        setFormError("We couldn't send the reset email. Please try again in a few minutes.");
+      }
+      return;
+    }
     if (authMode === 'login') {
       try {
-        const cleanEmail = (authForm.email || '').trim().toLowerCase();
-        let user = await getUserByEmail(cleanEmail);
-
-        // Check if user email belongs to known admin/site owner list
-        const isKnownAdmin = SITE_OWNER_EMAILS.some(e => e.toLowerCase() === cleanEmail);
-
-        if (!user && isKnownAdmin) {
-          user = {
-            id: `admin-${Date.now()}`,
-            email: cleanEmail.includes('@') ? cleanEmail : `${cleanEmail}@gmail.com`,
-            name: cleanEmail.includes('eric') ? 'Eric Haynie' : 'Alison Haney',
-            role: 'Admin',
-            assignedRoles: ['Admin', 'Moderator', 'Parent']
-          };
-        }
-
-        if (!user) {
-          setFormError("Incorrect email or password.");
-          return;
-        }
-
-        const inputHashed = await hashPassword(authForm.password);
-        if (user.password && user.password !== inputHashed && !isKnownAdmin) {
-          setFormError("Incorrect email or password.");
-          return;
-        }
-
-        let loggedUser = {
-          ...user,
-          password: user.password || inputHashed
-        };
-
-        if (isSiteOwner(loggedUser) || isKnownAdmin) {
-          loggedUser = {
-            ...loggedUser,
-            role: 'Admin',
-            assignedRoles: ['Admin', 'Moderator', 'Parent'],
-            isSiteOwner: true
-          };
-        }
-
-        setCurrentUser(loggedUser);
-        localStorage.setItem('grove_user', JSON.stringify(loggedUser));
+        const profile = await signInWithEmail(authForm.email, authForm.password);
+        localStorage.removeItem('grove_parent_user');
+        setCurrentUser(profile);
         setShowAuthModal(false);
         setFormError(null);
         setAuthForm({ email: '', password: '', name: '' });
         fetchData();
       } catch (err) {
         console.error(err);
-        setFormError("Login failed. Please check your credentials.");
+        setFormError(err.message || "Incorrect email or password.");
       }
     } else {
+      if (!authForm.name || !authForm.email || !authForm.password) {
+        setFormError("Please fill out your name, email and a password.");
+        return;
+      }
+      if (authForm.password.length < 8) {
+        setFormError("Please choose a password with at least 8 characters.");
+        return;
+      }
       try {
-        const existing = await getUserByEmail(authForm.email);
-        if (existing) {
-          setFormError("Email is already registered.");
-          return;
-        }
-        const isOwner = SITE_OWNER_EMAILS.includes((authForm.email || '').toLowerCase());
-        const user = await createUser({
+        const profile = await registerParent({
           email: authForm.email,
           password: authForm.password,
-          name: authForm.name,
-          role: isOwner ? 'Admin' : 'Parent',
-          assignedRoles: isOwner ? ['Admin', 'Moderator', 'Parent'] : ['Parent'],
-          parentId: null
+          name: authForm.name
         });
-        setCurrentUser(user);
-        setShowAuthModal(false);
-        setFormError(null);
         setAuthForm({ email: '', password: '', name: '' });
-        fetchData();
+        setFormError(null);
+        if (profile) {
+          setCurrentUser(profile);
+          setShowAuthModal(false);
+          fetchData();
+        } else {
+          setAuthMode('login');
+          setAuthNotice("Almost done. Check your email and open the confirmation link, then sign in here.");
+        }
       } catch (err) {
         console.error(err);
-        setFormError("Registration failed");
+        setFormError(err.message || "Registration failed");
       }
+    }
+  };
+
+  const handleSignOut = async () => {
+    localStorage.removeItem('grove_parent_user');
+    setCurrentUser(null);
+    setIsMobileDrawerOpen(false);
+    try { await signOutUser(); } catch (err) { console.error(err); }
+  };
+
+  const handleResetPasswordSubmit = async (e) => {
+    e.preventDefault();
+    if (resetPasswordInput.length < 8) {
+      setResetPasswordMsg({ kind: 'error', text: 'Please choose a password with at least 8 characters.' });
+      return;
+    }
+    try {
+      await setNewPassword(resetPasswordInput);
+      setResetPasswordMsg({ kind: 'success', text: 'Your password has been changed.' });
+      setResetPasswordInput('');
+      const profile = await getCurrentProfile();
+      if (profile) setCurrentUser(profile);
+    } catch (err) {
+      setResetPasswordMsg({ kind: 'error', text: err.message || 'Could not change the password.' });
     }
   };
 
@@ -1042,15 +1161,14 @@ export default function App() {
     setSubUserSuccess(null);
 
     try {
-      const existing = await getUserByEmail(newSubUserForm.email);
-      if (existing) {
-        setSubUserError("Email is already registered.");
-        return;
-      }
       const newSub = await createSubUser(currentUser.id, newSubUserForm);
       setSubUsers(prev => [...prev, newSub]);
       setNewSubUserForm({ email: '', password: '', name: '', role: 'Student' });
-      setSubUserSuccess("Child profile added successfully!");
+      setSubUserSuccess(newSub.signInWarning
+        ? `Child profile added. Their own sign-in wasn't created (${newSub.signInWarning}); you can still use Switch Profile.`
+        : newSubUserForm.password
+          ? "Child profile added. Your child can sign in after confirming the email we sent them."
+          : "Child profile added. Use Switch Profile to act as your child.");
     } catch (err) {
       console.error(err);
       setSubUserError(err.message || "Failed to create child profile");
@@ -1104,7 +1222,8 @@ export default function App() {
       category: newPostForm.category,
       categoryLabel: categoryLabels[newPostForm.category] || 'General',
       content: newPostForm.content,
-      tags: tagArray
+      tags: tagArray,
+      userId: currentUser ? currentUser.id : null
     };
 
     try {
@@ -1123,8 +1242,13 @@ export default function App() {
     e.preventDefault();
     if (!replyInput.trim() || !activePostDetail) return;
 
+    if (!currentUser) {
+      requireSignIn("Please sign in to reply.", () => {});
+      return;
+    }
     const replyPayload = {
-      author: currentUser ? currentUser.name : 'Parent Member',
+      author: currentUser.name,
+      userId: currentUser.id,
       content: replyInput
     };
 
@@ -1170,7 +1294,8 @@ export default function App() {
       categoryLabel: categoryLabels[requestForm.category] || 'General',
       content: requestForm.content,
       tags: tagArray,
-      reason: requestForm.reason
+      reason: requestForm.reason,
+      userId: currentUser ? currentUser.id : null
     };
 
     try {
@@ -1507,11 +1632,7 @@ export default function App() {
                 )}
 
                 <button 
-                  onClick={() => {
-                    localStorage.removeItem('grove_parent_user');
-                    setCurrentUser(null);
-                    setIsMobileDrawerOpen(false);
-                  }}
+                  onClick={handleSignOut}
                   style={{ width: '100%', fontSize: '0.75rem', padding: '5px 0', border: '1.5px solid var(--danger, #A0201A)', background: 'var(--surface-card, #FFFFFF)', color: 'var(--danger, #A0201A)', borderRadius: '4px', cursor: 'pointer', fontWeight: '700' }}
                 >
                   Sign Out
@@ -1594,7 +1715,7 @@ export default function App() {
                 <h1 className="page-title">Homeschool Dashboard</h1>
               </div>
               {(!currentUser || currentUser.role !== 'Student') && (
-                <button className="btn btn-primary" onClick={() => setShowCurriculumModal(true)}>
+                <button className="btn btn-primary" onClick={() => requireSignIn("Please sign in to write a review.", () => setShowCurriculumModal(true))}>
                   <PlusIcon /> Write Review
                 </button>
               )}
@@ -1905,7 +2026,7 @@ export default function App() {
               <div style={{ background: 'var(--surface-card, #FFFFFF)', border: '1px solid var(--line-strong, #6D7A6D)', borderRadius: '12px', padding: '1.25rem', display: 'flex', alignItems: 'center', gap: '1rem' }}>
                 <span style={{ fontSize: '2rem' }}>📚</span>
                 <div>
-                  <div style={{ fontSize: '1.5rem', fontWeight: '800', color: 'var(--brand, #1E3F20)', lineHeight: '1' }}>{curricula.length || stats.curricula || 14}</div>
+                  <div style={{ fontSize: '1.5rem', fontWeight: '800', color: 'var(--brand, #1E3F20)', lineHeight: '1' }}>{siteCounts ? siteCounts.curricula : curricula.length}</div>
                   <div style={{ fontSize: '0.8rem', color: 'var(--ink-muted, #556056)', fontWeight: '600', marginTop: '0.2rem' }}>Reviewed Curricula</div>
                 </div>
               </div>
@@ -1913,15 +2034,15 @@ export default function App() {
               <div style={{ background: 'var(--surface-card, #FFFFFF)', border: '1px solid var(--line-strong, #6D7A6D)', borderRadius: '12px', padding: '1.25rem', display: 'flex', alignItems: 'center', gap: '1rem' }}>
                 <span style={{ fontSize: '2rem' }}>💬</span>
                 <div>
-                  <div style={{ fontSize: '1.5rem', fontWeight: '800', color: 'var(--brand, #1E3F20)', lineHeight: '1' }}>{posts.length || 6}</div>
-                  <div style={{ fontSize: '0.8rem', color: 'var(--ink-muted, #556056)', fontWeight: '600', marginTop: '0.2rem' }}>Active Discussions</div>
+                  <div style={{ fontSize: '1.5rem', fontWeight: '800', color: 'var(--brand, #1E3F20)', lineHeight: '1' }}>{siteCounts ? siteCounts.discussions : posts.length}</div>
+                  <div style={{ fontSize: '0.8rem', color: 'var(--ink-muted, #556056)', fontWeight: '600', marginTop: '0.2rem' }}>Discussions</div>
                 </div>
               </div>
 
               <div style={{ background: 'var(--surface-card, #FFFFFF)', border: '1px solid var(--line-strong, #6D7A6D)', borderRadius: '12px', padding: '1.25rem', display: 'flex', alignItems: 'center', gap: '1rem' }}>
                 <span style={{ fontSize: '2rem' }}>🌲</span>
                 <div>
-                  <div style={{ fontSize: '1.5rem', fontWeight: '800', color: 'var(--brand, #1E3F20)', lineHeight: '1' }}>{fieldTrips.length || stats.trips || 8}</div>
+                  <div style={{ fontSize: '1.5rem', fontWeight: '800', color: 'var(--brand, #1E3F20)', lineHeight: '1' }}>{siteCounts ? siteCounts.fieldtrips : fieldTrips.length}</div>
                   <div style={{ fontSize: '0.8rem', color: 'var(--ink-muted, #556056)', fontWeight: '600', marginTop: '0.2rem' }}>Co-op Field Trips</div>
                 </div>
               </div>
@@ -2018,7 +2139,7 @@ export default function App() {
                 <h1 className="page-title">Curriculum Explorer</h1>
               </div>
               {(!currentUser || currentUser.role !== 'Student') && (
-                <button className="btn btn-primary" onClick={() => setShowCurriculumModal(true)}>
+                <button className="btn btn-primary" onClick={() => requireSignIn("Please sign in to write a review.", () => setShowCurriculumModal(true))}>
                   <PlusIcon /> Submit Curriculum Review
                 </button>
               )}
@@ -2217,7 +2338,7 @@ export default function App() {
                         </div>
                         <h3 className="card-title">{item.name}</h3>
                         <div style={{ marginBottom: '0.75rem' }}>
-                          <Rating value={item.rating} />
+                          <Rating value={item.rating} count={item.reviewCount || null} />
                         </div>
                         <p className="card-desc">{item.description}</p>
                         
@@ -2293,7 +2414,7 @@ export default function App() {
                 <h1 className="page-title">Field Trip Finder</h1>
               </div>
               {(!currentUser || currentUser.role !== 'Student') && (
-                <button className="btn btn-primary" onClick={() => setShowTripModal(true)}>
+                <button className="btn btn-primary" onClick={() => requireSignIn("Please sign in to share a field trip.", () => setShowTripModal(true))}>
                   <PlusIcon /> Share Field Trip
                 </button>
               )}
@@ -2712,19 +2833,8 @@ export default function App() {
                         }}
                       >
                         <span>{cat.label}</span>
-                        {isModeratorOrOwner(currentUser) && cat.id !== 'all' && (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleDeleteCategory(cat.id);
-                            }}
-                            title="Remove channel"
-                            style={{ background: 'none', border: 'none', color: 'var(--danger, #A0201A)', cursor: 'pointer', fontSize: '0.8rem', fontWeight: '800', padding: '0 4px' }}
-                          >
-                            ×
-                          </button>
-                        )}
+                        {/* Channel delete removed: it called a function that does not exist.
+                            Add it back in an admin area with a confirm step (see CHANGES.md). */}
                       </li>
                     ))}
                   </ul>
@@ -2874,7 +2984,11 @@ export default function App() {
                           <button 
                             onClick={async (e) => {
                               e.stopPropagation();
-                              await flagCommunityPost(post.id, "Flagged for moderator review");
+                              if (!currentUser) {
+                                requireSignIn("Please sign in to flag a post.", () => {});
+                                return;
+                              }
+                              await flagCommunityPost(post.id, "Flagged for moderator review", currentUser);
                               alert("Post flagged for Community Moderator review. Thank you!");
                             }}
                             style={{ background: 'none', border: 'none', color: 'var(--ink-muted, #556056)', cursor: 'pointer', fontSize: '0.75rem' }}
@@ -3097,7 +3211,8 @@ export default function App() {
                 value={newCurriculum.rating}
                 onChange={(e) => setNewCurriculum(prev => ({...prev, rating: parseInt(e.target.value)}))}
               >
-                <option value="5">⭐⭐⭐⭐⭐ (5 / 5)</option>
+                <option value="0" disabled>Choose a rating</option>
+              <option value="5">⭐⭐⭐⭐⭐ (5 / 5)</option>
                 <option value="4">⭐⭐⭐⭐ (4 / 5)</option>
                 <option value="3">⭐⭐⭐ (3 / 5)</option>
                 <option value="2">⭐⭐ (2 / 5)</option>
@@ -3383,6 +3498,7 @@ export default function App() {
               value={newTrip.rating}
               onChange={(e) => setNewTrip(prev => ({...prev, rating: parseInt(e.target.value)}))}
             >
+              <option value="0" disabled>Choose a rating</option>
               <option value="5">⭐⭐⭐⭐⭐ (5 / 5)</option>
               <option value="4">⭐⭐⭐⭐ (4 / 5)</option>
               <option value="3">⭐⭐⭐ (3 / 5)</option>
@@ -3579,29 +3695,44 @@ export default function App() {
       <GroveDialog
         open={showAuthModal}
         onClose={() => { setShowAuthModal(false); setFormError(null); }}
-        title={authMode === 'login' ? 'Sign In' : 'Create Account'}
+        title={authMode === 'login' ? 'Sign In' : authMode === 'forgot' ? 'Reset Password' : 'Create Account'}
         footer={<div className="form-actions" style={{ width: '100%', flexDirection: 'column', gap: '0.75rem' }}>
           <button type="submit" form="auth-form" className="btn btn-primary" style={{ width: '100%' }}>
-            {authMode === 'login' ? 'Sign In' : 'Register Parent Account'}
+            {authMode === 'login' ? 'Sign In' : authMode === 'forgot' ? 'Send Reset Link' : 'Register Parent Account'}
           </button>
+          {authMode === 'login' && (
+            <button
+              type="button"
+              onClick={() => { setAuthMode('forgot'); setFormError(null); setAuthNotice(null); }}
+              style={{ background: 'none', border: 'none', color: 'var(--color-primary)', fontSize: '0.85rem', cursor: 'pointer', textDecoration: 'underline' }}
+            >
+              Forgot your password?
+            </button>
+          )}
           <button
             type="button"
-            onClick={() => { setAuthMode(prev => prev === 'login' ? 'register' : 'login'); setFormError(null); }}
+            onClick={() => { setAuthMode(prev => prev === 'login' ? 'register' : 'login'); setFormError(null); setAuthNotice(null); }}
             style={{ background: 'none', border: 'none', color: 'var(--color-primary)', fontSize: '0.85rem', cursor: 'pointer', textDecoration: 'underline' }}
           >
-            {authMode === 'login' ? "Don't have an account? Register" : "Already have an account? Sign In"}
+            {authMode === 'login' ? "Don't have an account? Register" : "Back to Sign In"}
           </button>
         </div>}
         width="400px"
       >
         <form id="auth-form" onSubmit={handleAuthSubmit}>
           {formError && <Notice kind="error">{formError}</Notice>}
+          {authNotice && <Notice kind="success">{authNotice}</Notice>}
+          {authMode === 'register' && (
+            <p style={{ fontSize: '0.8rem', color: 'var(--ink-muted, #556056)', margin: '0 0 0.75rem 0' }}>
+              Parent accounts are for adults 18 and over. You can add your children's profiles after you sign in.
+            </p>
+          )}
 
           {authMode === 'register' && (
             <Field id="auth-name" label="Full Name" required>
               <input
                 type="text"
-                placeholder="Sarah Jenkins"
+                autoComplete="name"
                 value={authForm.name}
                 onChange={(e) => setAuthForm(prev => ({...prev, name: e.target.value}))}
               />
@@ -3617,12 +3748,39 @@ export default function App() {
             />
           </Field>
 
-          <Field id="auth-pass" label="Password" required>
+          {authMode !== 'forgot' && (
+            <Field id="auth-pass" label="Password" required>
+              <input
+                type="password"
+                autoComplete={authMode === 'login' ? 'current-password' : 'new-password'}
+                value={authForm.password}
+                onChange={(e) => setAuthForm(prev => ({...prev, password: e.target.value}))}
+              />
+            </Field>
+          )}
+        </form>
+      </GroveDialog>
+
+      {/* CHOOSE A NEW PASSWORD (opened from the reset email link) */}
+      <GroveDialog
+        open={showResetPasswordModal}
+        onClose={() => { setShowResetPasswordModal(false); setResetPasswordMsg(null); }}
+        title="Choose a New Password"
+        footer={<div className="form-actions" style={{ width: '100%' }}>
+          <button type="submit" form="reset-password-form" className="btn btn-primary" style={{ width: '100%' }}>
+            Save New Password
+          </button>
+        </div>}
+        width="400px"
+      >
+        <form id="reset-password-form" onSubmit={handleResetPasswordSubmit}>
+          {resetPasswordMsg && <Notice kind={resetPasswordMsg.kind}>{resetPasswordMsg.text}</Notice>}
+          <Field id="reset-pass" label="New Password" required>
             <input
               type="password"
-              placeholder="••••••••"
-              value={authForm.password}
-              onChange={(e) => setAuthForm(prev => ({...prev, password: e.target.value}))}
+              autoComplete="new-password"
+              value={resetPasswordInput}
+              onChange={(e) => setResetPasswordInput(e.target.value)}
             />
           </Field>
         </form>
@@ -3735,11 +3893,11 @@ export default function App() {
                     onChange={(e) => setProfileForm(prev => ({ ...prev, name: e.target.value }))}
                   />
                 </Field>
-                <Field id="edit-email" label="Email Address" required>
+                <Field id="edit-email" label="Email Address (used to sign in; ask the site owner to change it)">
                   <input
                     type="email"
                     value={profileForm.email}
-                    onChange={(e) => setProfileForm(prev => ({ ...prev, email: e.target.value }))}
+                    readOnly
                   />
                 </Field>
               </div>
@@ -3902,7 +4060,7 @@ export default function App() {
                     onChange={(e) => setNewSubUserForm(prev => ({ ...prev, email: e.target.value }))}
                   />
                 </Field>
-                <Field id="sub-pass" label="Child's Password" required>
+                <Field id="sub-pass" label="Child's Password (optional, for their own sign-in)">
                   <input 
                     type="password" 
                     placeholder="••••••••" 
@@ -4032,7 +4190,12 @@ export default function App() {
                   className="btn btn-sm"
                   onClick={async () => {
                     if (window.confirm(`Are you sure you want to permanently delete your parent account (${currentUser?.email}) and all linked child profiles? This action cannot be undone.`)) {
-                      await deleteUserAccount(currentUser.id);
+                      try {
+                        await deleteUserAccount();
+                      } catch (err) {
+                        alert(err.message || "We couldn't delete the account. Please try again.");
+                        return;
+                      }
                       localStorage.removeItem('grove_user');
                       localStorage.removeItem('grove_parent_user');
                       setCurrentUser(null);
@@ -4079,7 +4242,7 @@ export default function App() {
             </div>
 
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginBottom: '2rem' }}>
-              <Rating value={selectedCurriculumDetail.rating} />
+              <Rating value={selectedCurriculumDetail.rating} count={selectedCurriculumDetail.reviewCount || null} />
             </div>
 
             <div style={{ display: 'grid', gridTemplateColumns: '1.2fr 1fr', gap: '2rem' }}>
@@ -4386,7 +4549,7 @@ export default function App() {
                   <button 
                     type="button"
                     className="btn btn-secondary btn-sm"
-                    onClick={() => setShowAddTripReviewModal(true)}
+                    onClick={() => requireSignIn("Please sign in to write a review.", () => setShowAddTripReviewModal(true))}
                     style={{ fontSize: '0.8rem', padding: '0.4rem 0.8rem' }}
                   >
                     Add Field Trip Review
@@ -4791,8 +4954,9 @@ export default function App() {
           <Field id="trip-rev-rating" label="Rating" required>
             <select
               value={newTripReview.rating}
-              onChange={(e) => setNewTripReview(prev => ({ ...prev, rating: e.target.value }))}
+              onChange={(e) => setNewTripReview(prev => ({ ...prev, rating: parseInt(e.target.value) }))}
             >
+              <option value="0" disabled>Choose a rating</option>
               <option value="5">⭐⭐⭐⭐⭐ (5 / 5)</option>
               <option value="4">⭐⭐⭐⭐ (4 / 5)</option>
               <option value="3">⭐⭐⭐ (3 / 5)</option>

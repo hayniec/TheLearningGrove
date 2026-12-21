@@ -564,6 +564,9 @@ a:focus-visible,
              <span class="visually-hidden">4.2 out of 5 stars, 18 reviews</span></span>
    The stars are decorative; the number is the accessible truth. */
 .rating { display: inline-flex; align-items: center; gap: .35rem; }
+.rating .stars { display: inline-flex; gap: 2px; }
+.rating .stars svg { width: 1em; height: 1em; flex: none; }
+.rating--empty { color: var(--ink-muted); font-size: var(--text-sm); font-style: italic; }
 .rating svg, .rating .star-on  { fill: var(--star); color: var(--star); }
 .rating .star-off { fill: var(--star-empty); color: var(--star-empty); }
 .rating__value { font-weight: 700; color: var(--ink); font-size: var(--text-sm); }
