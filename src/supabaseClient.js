@@ -5,13 +5,79 @@ const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY || 'eyJhbGciOiJIU
 
 export const supabase = createClient(supabaseUrl, supabaseAnonKey);
 
-// Browser-safe SHA-256 password hashing using Web Crypto API
-export async function hashPassword(password) {
-  const utf8 = new TextEncoder().encode(password);
-  const hashBuffer = await crypto.subtle.digest('SHA-256', utf8);
-  const hashArray = Array.from(new Uint8Array(hashBuffer));
-  const hashHex = hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
-  return hashHex;
+// --- AUTHENTICATION (Supabase Auth) ---
+// Passwords are checked by Supabase Auth on the server. The browser never
+// sees or stores a password hash, and roles come from the database.
+
+export async function getCurrentProfile() {
+  const { data: { session } } = await supabase.auth.getSession();
+  if (!session) return null;
+  const { data, error } = await supabase
+    .from('users')
+    .select('*')
+    .eq('auth_id', session.user.id)
+    .maybeSingle();
+  if (error) throw error;
+  return data || null;
+}
+
+export async function signInWithEmail(email, password) {
+  const { error } = await supabase.auth.signInWithPassword({
+    email: (email || '').trim().toLowerCase(),
+    password
+  });
+  if (error) throw new Error('Incorrect email or password.');
+  const profile = await getCurrentProfile();
+  if (!profile) {
+    throw new Error('Your account is not finished yet. Please confirm your email address, then sign in again.');
+  }
+  return profile;
+}
+
+export async function registerParent({ email, password, name }) {
+  const { data, error } = await supabase.auth.signUp({
+    email: (email || '').trim().toLowerCase(),
+    password,
+    options: {
+      data: { name },
+      emailRedirectTo: window.location.origin
+    }
+  });
+  if (error) throw error;
+  // When email confirmation is on, there is no session until the email is confirmed.
+  if (!data.session) return null;
+  return await getCurrentProfile();
+}
+
+export async function signOutUser() {
+  await supabase.auth.signOut();
+}
+
+export async function sendPasswordReset(email) {
+  const { error } = await supabase.auth.resetPasswordForEmail((email || '').trim().toLowerCase(), {
+    redirectTo: window.location.origin
+  });
+  if (error) throw error;
+}
+
+export async function setNewPassword(newPassword) {
+  const { error } = await supabase.auth.updateUser({ password: newPassword });
+  if (error) throw error;
+}
+
+export function onAuthChange(callback) {
+  const { data } = supabase.auth.onAuthStateChange((event, session) => callback(event, session));
+  return () => data.subscription.unsubscribe();
+}
+
+// Real counts for the home page (works for guests too)
+export async function getSiteCounts() {
+  const { data, error } = await supabase.rpc('site_counts');
+  if (error) {
+    console.warn('getSiteCounts warning:', error);
+    return null;
+  }
+  return data;
 }
 
 // --- CURRICULA ---
@@ -101,7 +167,27 @@ export async function getCurricula() {
   defaultSampleCurricula.forEach(c => mergedMap.set(c.id, c));
   dbCurricula.forEach(c => mergedMap.set(c.id, c));
   localCurricula.forEach(c => mergedMap.set(c.id, c));
-  return Array.from(mergedMap.values());
+
+  // Ratings come only from parent reviews. A curriculum with no reviews has
+  // no rating, instead of the 5 stars its entry was created with.
+  let summaryById = new Map();
+  try {
+    const { data, error } = await supabase.rpc('curriculum_rating_summary');
+    if (!error && data) {
+      summaryById = new Map(data.map(r => [r.curriculumId, r]));
+    }
+  } catch (err) {
+    console.warn("curriculum_rating_summary exception:", err);
+  }
+
+  return Array.from(mergedMap.values()).map(c => {
+    const summary = summaryById.get(c.id);
+    return {
+      ...c,
+      rating: summary ? Number(summary.avg_rating) : null,
+      reviewCount: summary ? Number(summary.review_count) : 0
+    };
+  });
 }
 
 export async function getCurriculumReviews(curriculumId) {
@@ -129,8 +215,10 @@ export async function getCurriculumReviews(curriculumId) {
 
 export async function addCurriculum(item) {
   const id = item.name.toLowerCase().replace(/[^a-z0-9]/g, '-') + '-' + Date.now().toString().slice(-4);
-  const rating = Number(item.rating) || 5;
-  
+  const rating = Number(item.rating);
+  if (!item.userId) throw new Error('Please sign in to add a curriculum.');
+  if (!(rating >= 1 && rating <= 5)) throw new Error('Please choose a rating from 1 to 5 stars.');
+
   const newCurriculumItem = {
     id,
     name: item.name,
@@ -149,14 +237,14 @@ export async function addCurriculum(item) {
     videos: !!item.videos,
     description: item.description,
     gradeLevels: item.gradeLevels ? (Array.isArray(item.gradeLevels) ? item.gradeLevels : item.gradeLevels.split(',')) : [],
-    userId: item.userId || 'parent-1'
+    userId: item.userId
   };
 
   const newReviewItem = {
     id: `review-${id}-${Date.now().toString().slice(-4)}`,
     curriculumId: id,
-    userId: item.userId || 'parent-1',
-    userName: item.userName || 'Sarah Jenkins',
+    userId: item.userId,
+    userName: item.userName || 'Grove Parent',
     rating,
     favoritePart: item.favoritePart || '',
     description: item.description || '',
@@ -164,29 +252,17 @@ export async function addCurriculum(item) {
     createdAt: Date.now()
   };
 
-  // 1. Save to local storage for immediate offline / zero-fail operation
-  const existingLocalCurr = JSON.parse(localStorage.getItem('grove_custom_curricula') || '[]');
-  localStorage.setItem('grove_custom_curricula', JSON.stringify([newCurriculumItem, ...existingLocalCurr]));
+  // Save to the database first. If the database refuses (for example the
+  // person is signed out), show an error instead of keeping a local-only copy.
+  const dbCurriculumPayload = {
+    ...newCurriculumItem,
+    gradeLevels: Array.isArray(newCurriculumItem.gradeLevels) ? newCurriculumItem.gradeLevels.join(',') : newCurriculumItem.gradeLevels
+  };
+  const { error: currErr } = await supabase.from('curricula').insert([dbCurriculumPayload]);
+  if (currErr) throw currErr;
 
-  const existingLocalRev = JSON.parse(localStorage.getItem(`grove_reviews_${id}`) || '[]');
-  localStorage.setItem(`grove_reviews_${id}`, JSON.stringify([newReviewItem, ...existingLocalRev]));
-
-  // 2. Best-effort Supabase insert
-  try {
-    const dbCurriculumPayload = {
-      ...newCurriculumItem,
-      gradeLevels: Array.isArray(newCurriculumItem.gradeLevels) ? newCurriculumItem.gradeLevels.join(',') : newCurriculumItem.gradeLevels
-    };
-    await supabase.from('curricula').insert([dbCurriculumPayload]);
-  } catch (currErr) {
-    console.warn("addCurriculum DB warning, stored locally:", currErr);
-  }
-
-  try {
-    await supabase.from('curriculum_reviews').insert([newReviewItem]);
-  } catch (revErr) {
-    console.warn("addCurriculumReview DB warning, stored locally:", revErr);
-  }
+  const { error: revErr } = await supabase.from('curriculum_reviews').insert([newReviewItem]);
+  if (revErr) throw revErr;
 
   return newCurriculumItem;
 }
@@ -196,47 +272,34 @@ export async function addCurriculumReview(curriculumId, reviewItem) {
   const newReview = {
     id,
     curriculumId,
-    userId: reviewItem.userId || 'parent-1',
-    userName: reviewItem.userName || 'Sarah Jenkins',
-    rating: Number(reviewItem.rating) || 5,
+    userId: reviewItem.userId,
+    userName: reviewItem.userName || 'Grove Parent',
+    rating: Number(reviewItem.rating),
     favoritePart: reviewItem.favoritePart || '',
     description: reviewItem.description || '',
     websiteUrl: reviewItem.websiteUrl || reviewItem.purchaseUrl || '',
     createdAt: Date.now()
   };
 
-  // 1. Save locally for instant persistence
-  const existingLocal = JSON.parse(localStorage.getItem(`grove_reviews_${curriculumId}`) || '[]');
-  localStorage.setItem(`grove_reviews_${curriculumId}`, JSON.stringify([newReview, ...existingLocal]));
+  if (!newReview.userId) throw new Error('Please sign in to write a review.');
+  if (!(newReview.rating >= 1 && newReview.rating <= 5)) throw new Error('Please choose a rating from 1 to 5 stars.');
 
-  // 2. Best-effort Supabase insert
-  try {
-    await supabase.from('curriculum_reviews').insert([newReview]);
-  } catch (insErr) {
-    console.warn("addCurriculumReview DB insert warning, stored locally:", insErr);
-  }
+  const { error } = await supabase.from('curriculum_reviews').insert([newReview]);
+  if (error) throw error;
 
   return newReview;
 }
 
 // --- SITE OWNER IDENTIFICATION ---
-export const SITE_OWNER_EMAILS = [
-  'owner@thelearninggrove.org',
-  'admin@thelearninggrove.org',
-  'hostingsite.wanting320@passmail.net',
-  'allison.haynie35@gmail.com',
-  'allison.haynie35@gmail',
-  'eric.haynie@gmail.com',
-  'eric.haynie@gmail'
-];
-
+// These checks only decide what the screen shows. The database rules in
+// supabase/migrations decide what each account may actually do, so editing
+// the browser's copy of the user cannot grant more access.
 export function isSiteOwner(user) {
   if (!user) return false;
   const role = (user.role || '').toLowerCase();
   if (role === 'admin' || role === 'siteowner' || role === 'owner') return true;
   if (user.isSiteOwner || user.isAdmin) return true;
   if (user.assignedRoles && user.assignedRoles.some(r => ['admin', 'siteowner', 'owner'].includes((r || '').toLowerCase()))) return true;
-  if (user.email && SITE_OWNER_EMAILS.includes(user.email.toLowerCase())) return true;
   return false;
 }
 
@@ -295,18 +358,14 @@ export async function addFieldTrip(item) {
     userId: dbUserId 
   };
 
-  const existingLocal = JSON.parse(localStorage.getItem('grove_custom_fieldtrips') || '[]');
-  localStorage.setItem('grove_custom_fieldtrips', JSON.stringify([newItem, ...existingLocal]));
+  if (!newItem.userId) throw new Error('Please sign in to share a field trip.');
 
-  try {
-    const { error } = await supabase.from('fieldtrips').insert([newItem]);
-    if (error) {
-      console.warn("addFieldTrip insert warning, attempting short cost fallback:", error);
-      const fallbackItem = { ...newItem, cost: (item.cost || 'Free').slice(0, 10) };
-      await supabase.from('fieldtrips').insert([fallbackItem]);
-    }
-  } catch (err) {
-    console.warn("Supabase network exception, saved locally:", err);
+  const { error } = await supabase.from('fieldtrips').insert([newItem]);
+  if (error) {
+    console.warn("addFieldTrip insert warning, attempting short cost fallback:", error);
+    const fallbackItem = { ...newItem, cost: (item.cost || 'Free').slice(0, 10) };
+    const { error: err2 } = await supabase.from('fieldtrips').insert([fallbackItem]);
+    if (err2) throw err2;
   }
   return newItem;
 }
@@ -337,15 +396,10 @@ export async function getBusinessAds() {
 
 export async function addBusinessAd(item) {
   const id = item.businessName.toLowerCase().replace(/[^a-z0-9]/g, '-') + '-' + Date.now().toString().slice(-4);
-  const newItem = { ...item, id, userId: item.userId || 'parent-1' };
-  try {
-    const { error } = await supabase.from('businessads').insert([newItem]);
-    if (error) console.warn("addBusinessAd insert warning:", error);
-  } catch (e) {
-    console.warn("addBusinessAd exception:", e);
-  }
-  const existingLocal = JSON.parse(localStorage.getItem('grove_custom_ads') || '[]');
-  localStorage.setItem('grove_custom_ads', JSON.stringify([newItem, ...existingLocal]));
+  const newItem = { ...item, id };
+  if (!newItem.userId) throw new Error('Please sign in to list a business.');
+  const { error } = await supabase.from('businessads').insert([newItem]);
+  if (error) throw error;
   return newItem;
 }
 
@@ -383,7 +437,7 @@ export async function addResource(item) {
   const newItem = { 
     ...item, 
     id, 
-    userId: item.userId || 'parent-1', 
+    userId: item.userId,
     approved: item.approved !== undefined ? !!item.approved : false
   };
   const { error } = await supabase.from('resources').insert([newItem]);
@@ -407,77 +461,29 @@ export async function addPost(item) {
     ...item, 
     id, 
     timestamp: new Date().toISOString(),
-    userId: item.userId || 'parent-1'
+    userId: item.userId
   };
   const { error } = await supabase.from('posts').insert([newItem]);
   if (error) throw error;
   return newItem;
 }
 
-// --- USER AUTHENTICATION ---
+// --- USER PROFILES ---
+// Returns a profile the signed-in person is allowed to see (their own,
+// their household's, or anyone's for a site owner). Guests get nothing.
 export async function getUserByEmail(email) {
   if (!email) return null;
   const cleanEmail = email.trim().toLowerCase();
-
-  const defaultKnownUsers = [
-    {
-      id: 'admin-eric-haynie',
-      email: 'eric.haynie@gmail.com',
-      name: 'Eric Haynie',
-      role: 'Admin',
-      assignedRoles: ['Admin', 'Moderator', 'Parent']
-    },
-    {
-      id: 'admin-allison-haynie',
-      email: 'allison.haynie35@gmail.com',
-      name: 'Allison Haynie',
-      role: 'Admin',
-      assignedRoles: ['Admin', 'Moderator', 'Parent']
-    }
-  ];
-
-  try {
-    const { data, error } = await supabase
-      .from('users')
-      .select('*')
-      .ilike('email', cleanEmail)
-      .maybeSingle();
-    if (!error && data) return data;
-  } catch (err) {
-    console.warn("getUserByEmail DB exception:", err);
-  }
-
-  // Fallback to local custom users
-  const localUsers = JSON.parse(localStorage.getItem('grove_custom_users') || '[]');
-  const foundLocal = localUsers.find(u => u.email && u.email.toLowerCase() === cleanEmail);
-  if (foundLocal) return foundLocal;
-
-  // Fallback to default known users
-  const foundKnown = defaultKnownUsers.find(u => u.email.toLowerCase() === cleanEmail);
-  if (foundKnown) return foundKnown;
-
-  return null;
-}
-
-export async function createUser(user) {
-  const id = 'user-' + Date.now().toString() + '-' + Math.floor(Math.random() * 1000).toString();
-  const hashedPassword = await hashPassword(user.password);
-  const newUser = {
-    id,
-    email: user.email,
-    password: hashedPassword,
-    name: user.name,
-    role: user.role || 'Parent'
-  };
-  if (user.parentId) {
-    newUser.parentId = user.parentId;
-  }
-  const { error } = await supabase.from('users').insert([newUser]);
+  const { data, error } = await supabase
+    .from('users')
+    .select('*')
+    .ilike('email', cleanEmail)
+    .maybeSingle();
   if (error) {
-    console.error("Supabase createUser error:", error);
-    throw error;
+    console.warn("getUserByEmail DB warning:", error);
+    return null;
   }
-  return newUser;
+  return data || null;
 }
 
 export function getFamilyHeadId(user) {
@@ -524,69 +530,36 @@ export async function getCoParents(parentUser) {
 }
 
 export async function linkCoParent(currentParentUser, coParentEmail) {
-  const familyHeadId = getFamilyHeadId(currentParentUser);
-  const coParent = await getUserByEmail(coParentEmail);
-  if (!coParent) {
-    throw new Error(`No account found for "${coParentEmail}". Ask your co-parent to register first, then link them here!`);
-  }
-  if (coParent.role !== 'Parent') {
-    throw new Error(`Account "${coParentEmail}" is not registered as a Parent account.`);
-  }
-  if (coParent.id === currentParentUser.id) {
-    throw new Error("You are already the active parent of this household.");
-  }
-
-  // Update co-parent record trying parentId first, falling back to parentid
-  let res = await supabase
-    .from('users')
-    .update({ parentId: familyHeadId })
-    .eq('id', coParent.id)
-    .select()
-    .maybeSingle();
-
-  if (res.error) {
-    console.warn("linkCoParent parentId update fallback to parentid:", res.error);
-    res = await supabase
-      .from('users')
-      .update({ parentid: familyHeadId })
-      .eq('id', coParent.id)
-      .select()
-      .maybeSingle();
-  }
-
-  if (res.error) throw res.error;
-  return res.data || { ...coParent, parentId: familyHeadId, parentid: familyHeadId };
+  const { data, error } = await supabase.rpc('link_co_parent', { p_email: coParentEmail });
+  if (error) throw new Error(error.message || 'Could not link that co-parent.');
+  return data;
 }
 
 export async function createSubUser(parentUserOrId, subUser) {
-  const parentId = typeof parentUserOrId === 'object' ? getFamilyHeadId(parentUserOrId) : parentUserOrId;
-  const id = 'user-' + Date.now().toString() + '-' + Math.floor(Math.random() * 1000).toString();
-  const hashedPassword = await hashPassword(subUser.password);
-  
-  const newUser = {
-    id,
-    email: subUser.email,
-    password: hashedPassword,
-    name: subUser.name,
-    role: subUser.role || 'Student',
-    parentId: parentId
-  };
-  
-  let { error } = await supabase.from('users').insert([newUser]);
-  if (error) {
-    console.warn("createSubUser parentId insert fallback to parentid:", error);
-    const fallbackUser = {
-      id,
-      email: subUser.email,
-      password: hashedPassword,
-      name: subUser.name,
-      role: subUser.role || 'Student',
-      parentid: parentId
-    };
-    const res2 = await supabase.from('users').insert([fallbackUser]);
-    if (res2.error) throw res2.error;
+  const { data: profile, error } = await supabase.rpc('add_child_profile', {
+    p_name: subUser.name,
+    p_email: subUser.email
+  });
+  if (error) throw new Error(error.message || 'Could not add the child profile.');
+
+  // Optional: give the child their own sign-in. This uses a separate client
+  // that does not save a session, so the parent stays signed in. The child's
+  // sign-in is linked to the profile above once the email is confirmed.
+  if (subUser.password) {
+    const childAuth = createClient(supabaseUrl, supabaseAnonKey, {
+      auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false, storageKey: 'grove-child-signup' }
+    });
+    const { error: signUpErr } = await childAuth.auth.signUp({
+      email: subUser.email.trim().toLowerCase(),
+      password: subUser.password,
+      options: { data: { name: subUser.name }, emailRedirectTo: window.location.origin }
+    });
+    if (signUpErr) {
+      console.warn('Child sign-in was not created:', signUpErr);
+      return { ...profile, signInWarning: signUpErr.message };
+    }
   }
-  return newUser;
+  return profile;
 }
 
 // --- PENDING RESOURCES MODERATION ---
@@ -664,84 +637,34 @@ export async function createCommunityPost(post) {
     created_at: new Date().toISOString()
   };
 
-  const existingLocal = JSON.parse(localStorage.getItem('grove_custom_posts') || '[]');
-  localStorage.setItem('grove_custom_posts', JSON.stringify([newPost, ...existingLocal]));
+  // The board reads from communityposts. Save there first and report a refusal.
+  const { error } = await supabase.from('communityposts').insert([newPost]);
+  if (error) throw error;
 
-  try {
-    await supabase.from('posts').insert([newPost]);
-  } catch (e) { console.warn("insert into posts error:", e); }
-
-  try {
-    await supabase.from('communityposts').insert([newPost]);
-  } catch (e) { console.warn("insert into communityposts error:", e); }
+  // Older copy kept for compatibility with earlier builds
+  const { error: legacyErr } = await supabase.from('posts').insert([newPost]);
+  if (legacyErr) console.warn("insert into posts warning:", legacyErr);
 
   return newPost;
 }
 
 export async function addCommunityReply(postId, reply) {
-  const newReply = {
-    id: 'reply-' + Date.now().toString(),
-    ...reply,
-    created_at: new Date().toISOString()
-  };
-
-  const existingLocal = JSON.parse(localStorage.getItem('grove_custom_posts') || '[]');
-  const updatedLocal = existingLocal.map(p => p.id === postId ? { ...p, replies: [...(p.replies || []), newReply] } : p);
-  localStorage.setItem('grove_custom_posts', JSON.stringify(updatedLocal));
-
-  try {
-    const { data: existingPost } = await supabase
-      .from('posts')
-      .select('replies')
-      .eq('id', postId)
-      .maybeSingle();
-
-    const currentReplies = existingPost?.replies || [];
-    const updatedReplies = [...currentReplies, newReply];
-
-    await supabase
-      .from('posts')
-      .update({ replies: updatedReplies })
-      .eq('id', postId);
-  } catch (e) { console.warn("update posts replies error:", e); }
-
-  try {
-    const { data: existingCommPost } = await supabase
-      .from('communityposts')
-      .select('replies')
-      .eq('id', postId)
-      .maybeSingle();
-
-    const currentReplies = existingCommPost?.replies || [];
-    const updatedReplies = [...currentReplies, newReply];
-
-    await supabase
-      .from('communityposts')
-      .update({ replies: updatedReplies })
-      .eq('id', postId);
-  } catch (e) { console.warn("update communityposts replies error:", e); }
-
-  return newReply;
+  const { data, error } = await supabase.rpc('add_community_reply', { p_post_id: postId, p_reply: reply });
+  if (error) throw error;
+  return data;
 }
-
-
 
 export async function likeCommunityPost(postId, currentLikes) {
-  const updatedLikes = (currentLikes || 0) + 1;
-  const { error } = await supabase
-    .from('posts')
-    .update({ likes: updatedLikes })
-    .eq('id', postId);
-  if (error) console.warn("likeCommunityPost update warning:", error);
-  return updatedLikes;
+  const { data, error } = await supabase.rpc('like_community_post', { p_post_id: postId });
+  if (error) {
+    console.warn("likeCommunityPost warning:", error);
+    return currentLikes || 0;
+  }
+  return data;
 }
 
-export async function flagCommunityPost(postId, reason) {
-  const { error } = await supabase
-    .from('posts')
-    .update({ flagged: true, flag_reason: reason })
-    .eq('id', postId);
-  if (error) console.warn("flagCommunityPost update warning:", error);
+export async function flagCommunityPost(postId, reason, flaggedBy = null) {
+  await flagContentItem('post', postId, reason, flaggedBy);
   return true;
 }
 
@@ -785,7 +708,8 @@ export async function approveDiscussionRequest(requestId, requestObj) {
     category: requestObj.category,
     categoryLabel: requestObj.categoryLabel || 'General',
     content: requestObj.content,
-    tags: requestObj.tags || []
+    tags: requestObj.tags || [],
+    userId: requestObj.userId || null
   });
 
   return newPost;
@@ -802,84 +726,11 @@ export async function deleteSubUser(childId) {
   return true;
 }
 
-export async function deleteUserAccount(userId, userObject) {
-  const targetId = userId;
-
-  // 1. Delete linked student/child subusers
-  try {
-    await supabase.from('users').delete().eq('parentId', targetId);
-    await supabase.from('users').delete().eq('parentid', targetId);
-  } catch (e) {
-    console.warn("deleteUserAccount subusers warning:", e);
-  }
-
-  // 2. Anonymize Curriculum Reviews
-  try {
-    await supabase
-      .from('curriculum_reviews')
-      .update({ userId: 'former-grove-parent', userName: 'Former Grove Parent' })
-      .eq('userId', targetId);
-  } catch (e) {
-    console.warn("Anonymize curriculum_reviews warning:", e);
-  }
-
-  // 3. Anonymize Field Trips
-  try {
-    await supabase
-      .from('fieldtrips')
-      .update({ userId: 'former-grove-parent', submittedBy: 'Former Grove Parent' })
-      .eq('userId', targetId);
-  } catch (e) {
-    console.warn("Anonymize fieldtrips warning:", e);
-  }
-
-  // 4. Anonymize Field Trip Reviews
-  try {
-    await supabase
-      .from('fieldtrip_reviews')
-      .update({ userId: 'former-grove-parent', userName: 'Former Grove Parent' })
-      .eq('userId', targetId);
-  } catch (e) {
-    console.warn("Anonymize fieldtrip_reviews warning:", e);
-  }
-
-  // 5. Anonymize Business Ads
-  try {
-    await supabase
-      .from('businessads')
-      .update({ userId: 'former-grove-parent', owner: 'Former Grove Parent', submittedBy: 'Former Grove Parent' })
-      .eq('userId', targetId);
-  } catch (e) {
-    console.warn("Anonymize businessads warning:", e);
-  }
-
-  // 6. Anonymize Community Posts
-  try {
-    await supabase
-      .from('communityposts')
-      .update({ userId: 'former-grove-parent', author: 'Former Grove Parent' })
-      .eq('userId', targetId);
-
-    await supabase
-      .from('posts')
-      .update({ userId: 'former-grove-parent', author: 'Former Grove Parent' })
-      .eq('userId', targetId);
-  } catch (e) {
-    console.warn("Anonymize communityposts warning:", e);
-  }
-
-  // 7. Delete User Credential Row (Scrubbing PII)
-  try {
-    const { error } = await supabase.from('users').delete().eq('id', targetId);
-    if (error) console.warn("deleteUserAccount DB warning:", error);
-  } catch (err) {
-    console.warn("deleteUserAccount exception:", err);
-  }
-
-  // Clean local custom user records
-  const localCustomUsers = JSON.parse(localStorage.getItem('grove_custom_users') || '[]');
-  localStorage.setItem('grove_custom_users', JSON.stringify(localCustomUsers.filter(u => u.id !== targetId && u.parentId !== targetId && u.parentid !== targetId)));
-
+export async function deleteUserAccount() {
+  const { error } = await supabase.rpc('delete_my_account');
+  if (error) throw new Error(error.message || 'Could not delete the account.');
+  localStorage.removeItem('grove_custom_users');
+  await supabase.auth.signOut();
   return true;
 }
 
@@ -898,44 +749,11 @@ export async function deleteFieldTrip(tripId) {
 
 export async function deleteCommunityReply(postId, replyId) {
   const existingLocal = JSON.parse(localStorage.getItem('grove_custom_posts') || '[]');
-  const updatedLocal = existingLocal.map(p => {
-    if (p.id === postId) {
-      return { ...p, replies: (p.replies || []).filter(r => r.id !== replyId) };
-    }
-    return p;
-  });
+  const updatedLocal = existingLocal.map(p => p.id === postId ? { ...p, replies: (p.replies || []).filter(r => r.id !== replyId) } : p);
   localStorage.setItem('grove_custom_posts', JSON.stringify(updatedLocal));
 
-  try {
-    const { data: existingPost } = await supabase
-      .from('posts')
-      .select('replies')
-      .eq('id', postId)
-      .maybeSingle();
-
-    if (existingPost && existingPost.replies) {
-      const updated = existingPost.replies.filter(r => r.id !== replyId);
-      await supabase.from('posts').update({ replies: updated }).eq('id', postId);
-    }
-  } catch (e) {
-    console.warn("deleteCommunityReply DB warning:", e);
-  }
-
-  try {
-    const { data: existingCommPost } = await supabase
-      .from('communityposts')
-      .select('replies')
-      .eq('id', postId)
-      .maybeSingle();
-
-    if (existingCommPost && existingCommPost.replies) {
-      const updated = existingCommPost.replies.filter(r => r.id !== replyId);
-      await supabase.from('communityposts').update({ replies: updated }).eq('id', postId);
-    }
-  } catch (e) {
-    console.warn("deleteCommunityReply DB warning 2:", e);
-  }
-
+  const { error } = await supabase.rpc('delete_community_reply', { p_post_id: postId, p_reply_id: replyId });
+  if (error) throw error;
   return true;
 }
 
@@ -995,22 +813,19 @@ export async function addFieldTripReview(tripId, reviewItem) {
   const newReview = {
     id,
     tripId,
-    userId: reviewItem.userId || 'parent-1',
-    userName: reviewItem.userName || 'Sarah Jenkins',
-    rating: Number(reviewItem.rating) || 5,
+    userId: reviewItem.userId,
+    userName: reviewItem.userName || 'Grove Parent',
+    rating: Number(reviewItem.rating),
     favoritePart: reviewItem.favoritePart || '',
     description: reviewItem.description || '',
     createdAt: Date.now()
   };
 
-  const existingLocal = JSON.parse(localStorage.getItem(`grove_trip_reviews_${tripId}`) || '[]');
-  localStorage.setItem(`grove_trip_reviews_${tripId}`, JSON.stringify([newReview, ...existingLocal]));
+  if (!newReview.userId) throw new Error('Please sign in to write a review.');
+  if (!(newReview.rating >= 1 && newReview.rating <= 5)) throw new Error('Please choose a rating from 1 to 5 stars.');
 
-  try {
-    await supabase.from('fieldtrip_reviews').insert([newReview]);
-  } catch (err) {
-    console.warn("addFieldTripReview DB warning, saved locally:", err);
-  }
+  const { error } = await supabase.from('fieldtrip_reviews').insert([newReview]);
+  if (error) throw error;
 
   return newReview;
 }
@@ -1037,6 +852,7 @@ export async function flagContentItem(itemType, itemId, reason, flaggedBy) {
     itemId,
     reason,
     flaggedBy: flaggedBy ? flaggedBy.name || flaggedBy.email || flaggedBy.id : 'Anonymous Parent',
+    userId: flaggedBy ? flaggedBy.id : null,
     createdAt: new Date().toISOString()
   };
 
@@ -1094,47 +910,20 @@ export async function deleteCurriculumReview(reviewId) {
 
 // --- ADMIN & SITE OWNER ROLE MANAGEMENT ---
 export async function getAllUsers() {
-  let dbUsers = [];
-  try {
-    const { data, error } = await supabase.from('users').select('*');
-    if (!error && data) dbUsers = data;
-  } catch (err) {
-    console.warn("getAllUsers exception:", err);
+  const { data, error } = await supabase.from('users').select('*').order('name');
+  if (error) {
+    console.warn("getAllUsers warning:", error);
+    return [];
   }
-
-  const defaultUsers = [
-    { id: 'admin-eric-haynie', name: 'Eric Haynie', email: 'eric.haynie@gmail.com', role: 'Admin', assignedRoles: ['Admin', 'Moderator', 'Parent'] },
-    { id: 'admin-allison-haynie', name: 'Allison Haynie', email: 'allison.haynie35@gmail.com', role: 'Admin', assignedRoles: ['Admin', 'Moderator', 'Parent'] }
-  ];
-
-  const localCustom = JSON.parse(localStorage.getItem('grove_custom_users') || '[]');
-  const combined = [...defaultUsers, ...dbUsers, ...localCustom];
-  
-  const map = new Map();
-  combined.forEach(u => {
-    if (u.id) {
-      const assigned = u.assignedRoles || [u.role || 'Parent'];
-      map.set(u.id, { ...u, assignedRoles: assigned });
-    }
-  });
-  return Array.from(map.values());
+  return (data || []).map(u => ({ ...u, assignedRoles: u.assignedRoles || [u.role || 'Parent'] }));
 }
 
 export async function updateUserRolePermissions(userId, primaryRole, assignedRoles = [primaryRole]) {
-  try {
-    const { error } = await supabase
-      .from('users')
-      .update({ role: primaryRole, assignedRoles })
-      .eq('id', userId);
-    if (error) console.warn("updateUserRolePermissions DB warning:", error);
-  } catch (err) {
-    console.warn("updateUserRolePermissions exception:", err);
-  }
-
-  const localCustom = JSON.parse(localStorage.getItem('grove_custom_users') || '[]');
-  const updatedLocal = localCustom.map(u => u.id === userId ? { ...u, role: primaryRole, assignedRoles } : u);
-  localStorage.setItem('grove_custom_users', JSON.stringify(updatedLocal));
-
+  const { error } = await supabase
+    .from('users')
+    .update({ role: primaryRole, assignedRoles })
+    .eq('id', userId);
+  if (error) throw new Error(error.message || 'Only a site owner can change roles.');
   return { id: userId, role: primaryRole, assignedRoles };
 }
 
@@ -1142,57 +931,26 @@ export async function updateUserRolePermissions(userId, primaryRole, assignedRol
 export async function updateUserProfile(userId, updates) {
   const payload = {
     name: updates.name,
-    email: updates.email,
     bio: updates.bio || '',
     stateRegion: updates.stateRegion || ''
   };
-
-  try {
-    const { data, error } = await supabase
-      .from('users')
-      .update(payload)
-      .eq('id', userId)
-      .select()
-      .maybeSingle();
-
-    if (error) console.warn("updateUserProfile DB warning:", error);
-    if (data) return data;
-  } catch (err) {
-    console.warn("updateUserProfile exception:", err);
-  }
-
-  // Update in local storage custom users fallback
-  const localCustom = JSON.parse(localStorage.getItem('grove_custom_users') || '[]');
-  const updatedLocal = localCustom.map(u => u.id === userId ? { ...u, ...payload } : u);
-  localStorage.setItem('grove_custom_users', JSON.stringify(updatedLocal));
-
-  return { id: userId, ...payload };
+  const { data, error } = await supabase
+    .from('users')
+    .update(payload)
+    .eq('id', userId)
+    .select()
+    .maybeSingle();
+  if (error) throw error;
+  return data || { id: userId, ...payload };
 }
 
-export async function changeUserPassword(userId, currentPassword, newPassword) {
-  const oldHashed = await hashPassword(currentPassword);
-  const newHashed = await hashPassword(newPassword);
-
-  let { data: user } = await supabase.from('users').select('*').eq('id', userId).maybeSingle();
-  
-  if (user && user.password && user.password !== oldHashed) {
-    throw new Error("Current password does not match.");
-  }
-
-  try {
-    const { error } = await supabase
-      .from('users')
-      .update({ password: newHashed })
-      .eq('id', userId);
-    if (error) console.warn("changeUserPassword DB warning:", error);
-  } catch (err) {
-    console.warn("changeUserPassword exception:", err);
-  }
-
-  // Update local custom users fallback
-  const localCustom = JSON.parse(localStorage.getItem('grove_custom_users') || '[]');
-  const updatedLocal = localCustom.map(u => u.id === userId ? { ...u, password: newHashed } : u);
-  localStorage.setItem('grove_custom_users', JSON.stringify(updatedLocal));
-
+export async function changeUserPassword(currentPassword, newPassword) {
+  // Confirm the current password with Supabase Auth, then set the new one.
+  const { data: { session } } = await supabase.auth.getSession();
+  if (!session) throw new Error("Please sign in again.");
+  const { error: checkErr } = await supabase.auth.signInWithPassword({ email: session.user.email, password: currentPassword });
+  if (checkErr) throw new Error("Current password does not match.");
+  const { error } = await supabase.auth.updateUser({ password: newPassword });
+  if (error) throw error;
   return true;
 }

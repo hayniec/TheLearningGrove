@@ -1,5 +1,12 @@
 -- =========================================================================
 -- THE LEARNING GROVE - COMPLETE DATABASE SETUP & SEED SCRIPT
+--
+-- WARNING: this script DROPS every table and all of their data. Use it only
+-- to build a brand-new, empty database. After it, run
+-- supabase/migrations/20261220_secure_auth_and_rls.sql to add sign-in and
+-- the database access rules. Accounts are created by registering on the site
+-- (Supabase Auth); there are no passwords in this file.
+--
 -- Copy and run this entire script in your Supabase SQL Editor:
 -- https://supabase.com/dashboard/project/amillvpnviaymjbfunep/sql
 -- =========================================================================
@@ -18,7 +25,6 @@ DROP TABLE IF EXISTS users CASCADE;
 CREATE TABLE users (
   id TEXT PRIMARY KEY,
   email TEXT UNIQUE NOT NULL,
-  password TEXT NOT NULL,
   name TEXT,
   role TEXT DEFAULT 'Parent',
   "assignedRoles" TEXT[] DEFAULT ARRAY['Parent'],
@@ -136,9 +142,5 @@ CREATE TABLE resources (
   "createdAt" BIGINT
 );
 
--- Step 3: Reseed USERS (ONLY Eric Haynie & Allison Haynie)
--- Password hash for 'rar0117' (SHA-256): 
--- b561d1660c5b9d5526050b73aab5e88c87299175f0b1e8144bbcdb7681cd11d3
-INSERT INTO users (id, email, password, name, role, "assignedRoles", "parentId") VALUES
-('admin-eric-haynie', 'eric.haynie@gmail.com', 'b561d1660c5b9d5526050b73aab5e88c87299175f0b1e8144bbcdb7681cd11d3', 'Eric Haynie', 'Admin', ARRAY['Admin', 'Moderator', 'Parent'], NULL),
-('admin-allison-haynie', 'allison.haynie35@gmail.com', 'b561d1660c5b9d5526050b73aab5e88c87299175f0b1e8144bbcdb7681cd11d3', 'Allison Haynie', 'Admin', ARRAY['Admin', 'Moderator', 'Parent'], NULL);
+-- Step 3: No user rows are seeded. Register on the site, then follow the
+-- "make yourself the one site owner" step at the end of the security migration.

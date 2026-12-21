@@ -1,7 +1,13 @@
 import { createClient } from '@supabase/supabase-js';
 
 const SUPABASE_URL = process.env.VITE_SUPABASE_URL || 'https://xyzcompany.supabase.co';
-const SUPABASE_KEY = process.env.VITE_SUPABASE_ANON_KEY || 'public-anon-key';
+// With the database access rules on, clearing tables needs the service role
+// key. Keep that key out of the code and out of git: set it in your shell.
+const SUPABASE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
+if (!SUPABASE_KEY) {
+  console.error('Set SUPABASE_SERVICE_ROLE_KEY in your shell to run this script.');
+  process.exit(1);
+}
 
 const supabase = createClient(SUPABASE_URL, SUPABASE_KEY);
 
@@ -16,32 +22,12 @@ async function reseed() {
     await supabase.from('businessads').delete().neq('id', '0');
     await supabase.from('communityposts').delete().neq('id', '0');
     await supabase.from('posts').delete().neq('id', '0');
-    await supabase.from('users').delete().neq('id', '0');
   } catch (e) {
     console.warn('Cleanup note:', e.message);
   }
 
-  // 2. Insert Site Owners Only
-  console.log('Inserting site owners (Eric Haynie & Allison Haynie)...');
-  const { error: userErr } = await supabase.from('users').upsert([
-    {
-      id: 'admin-eric-haynie',
-      email: 'eric.haynie@gmail.com',
-      password: 'b561d1660c5b9d5526050b73aab5e88c87299175f0b1e8144bbcdb7681cd11d3',
-      name: 'Eric Haynie',
-      role: 'Admin',
-      assignedRoles: ['Admin', 'Moderator', 'Parent']
-    },
-    {
-      id: 'admin-allison-haynie',
-      email: 'allison.haynie35@gmail.com',
-      password: 'b561d1660c5b9d5526050b73aab5e88c87299175f0b1e8144bbcdb7681cd11d3',
-      name: 'Allison Haynie',
-      role: 'Admin',
-      assignedRoles: ['Admin', 'Moderator', 'Parent']
-    }
-  ]);
-  if (userErr) console.warn('Users upsert note:', userErr.message);
+  // 2. No accounts are inserted here. Accounts are created by registering on
+  //    the site (Supabase Auth). See CHANGES.md for making the owner account.
 
   console.log('✅ Clean database reseed process completed!');
 }
